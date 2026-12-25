@@ -35,7 +35,8 @@ quotidien, pas une colorimétrie parfaite.
 - **Très légères lignes sur le noir** en qualité haute ; quelques lignes isolées en brouillon.
 - **Couleurs** : correction réglée à l'œil (papier ordinaire, encres compatibles), un peu
   terne. Les tables d'étalonnage de `cnmdump5.dll` ne sont pas exploitées.
-- **Niveaux de gris** : pas de courbe de correction (la couleur en a une).
+- **Niveaux de gris** : même courbe que les tons neutres en couleur (papier ordinaire), pas
+  encore jugée sur une page imprimée.
 
 ## Fonctions du pilote Windows absentes
 
@@ -49,7 +50,8 @@ quotidien, pas une colorimétrie parfaite.
 
 ## Outils et confort
 
-- Message d'erreur BJNP : affiche toujours le port 8611, même pour `HOST:PORT`.
+- Relais CUPS : si l'imprimante disparaît au milieu d'un travail, celui-ci est abandonné, sans
+  reprise, et CUPS peut le croire réussi si toutes les données étaient déjà transmises au relais.
 - `mx870-testpage` : la mire `colors` applique ses corrections par-dessus celle de
   l'encodeur ; à revoir si l'étalonnage reprend.
 
