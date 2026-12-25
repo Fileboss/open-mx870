@@ -39,6 +39,7 @@
 #define OPEN_RETRY_MS 2000      /* a printer busy with another job ignores job requests */
 #define OPEN_TIMEOUT_MS 1800000 /* ... until that job ends: wait up to 30 min */
 #define DISCOVER_MS 1500
+#define DISCOVER_REPEAT_MS 500 /* broadcasts get lost on Wi-Fi: ask again */
 
 struct bjnp_job_s {
   struct sockaddr_storage addr;
@@ -95,6 +96,12 @@ static long check_response(const uint8_t *h, size_t got, int cmd)
       get16(h + 6) != 0)
     return -1;
   return (long)get32(h + 12);
+}
+
+static int addr_port(const struct sockaddr_storage *addr)
+{
+  return ntohs(addr->ss_family == AF_INET6 ? ((const struct sockaddr_in6 *)addr)->sin6_port
+                                           : ((const struct sockaddr_in *)addr)->sin_port);
 }
 
 /* host is "name", "a.b.c.d" or "name:port" (port defaults to 8611). */
@@ -198,18 +205,13 @@ int bjnp_get_device_id(const char *host, char *id, size_t idlen, int timeout_ms)
   return 0;
 }
 
-int bjnp_discover(bjnp_printer_t *printers, int max, int timeout_ms)
+/* Send one discovery request to the broadcast address of every IPv4 interface. */
+static void broadcast_discover(int fd)
 {
   struct ifaddrs *ifs, *ifa;
-  uint8_t req[HDR_LEN], resp[256];
-  int fd, on = 1, found = 0;
-  struct timespec start, now;
+  uint8_t req[HDR_LEN];
 
-  if ((fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
-    return -1;
-  setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
   header(req, CMD_DISCOVER, next_seq(), 0, 0);
-
   if (getifaddrs(&ifs) == 0) {
     for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
       if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET && ifa->ifa_broadaddr &&
@@ -222,20 +224,39 @@ int bjnp_discover(bjnp_printer_t *printers, int max, int timeout_ms)
     }
     freeifaddrs(ifs);
   }
+}
+
+int bjnp_discover(bjnp_printer_t *printers, int max, int timeout_ms)
+{
+  uint8_t resp[256];
+  int fd, on = 1, found = 0;
+  long next_send = 0;
+  struct timespec start, now;
+
+  if ((fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
+    return -1;
+  setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
 
   clock_gettime(CLOCK_MONOTONIC, &start);
   for (;;) {
     struct sockaddr_in from;
     socklen_t fromlen = sizeof(from);
-    long left;
+    long elapsed, wait;
     ssize_t n;
     char host[64];
     int dup = 0;
 
     clock_gettime(CLOCK_MONOTONIC, &now);
-    left = timeout_ms - ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000);
-    if (left <= 0 || found >= max || wait_readable(fd, (int)left))
+    elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+    if (elapsed >= timeout_ms || found >= max)
       break;
+    if (elapsed >= next_send) {
+      broadcast_discover(fd);
+      next_send = elapsed + DISCOVER_REPEAT_MS;
+    }
+    wait = (next_send < timeout_ms ? next_send : timeout_ms) - elapsed;
+    if (wait_readable(fd, (int)wait))
+      continue;
     n = recvfrom(fd, resp, sizeof(resp), 0, (struct sockaddr *)&from, &fromlen);
     if (n < HDR_LEN || check_response(resp, (size_t)n, CMD_DISCOVER) < 0)
       continue;
@@ -351,7 +372,8 @@ bjnp_job_t *bjnp_job_open(const char *host, const char *user, const char *title,
       if (is_auto && !rediscovered++ && !bjnp_find_printer(found, sizeof(found), 1) &&
           !resolve(found, &job->addr, &job->addrlen, SOCK_DGRAM))
         continue;
-      snprintf(err, errlen, "%s did not answer the BJNP job request (UDP %d)", host, BJNP_PORT);
+      snprintf(err, errlen, "%s did not answer the BJNP job request (UDP %d)", host,
+               addr_port(&job->addr));
       free(job);
       return NULL;
     }
@@ -368,7 +390,8 @@ bjnp_job_t *bjnp_job_open(const char *host, const char *user, const char *title,
 
   if ((job->tcp = socket(job->addr.ss_family, SOCK_STREAM, 0)) < 0 ||
       connect(job->tcp, (struct sockaddr *)&job->addr, job->addrlen)) {
-    snprintf(err, errlen, "cannot connect to %s:%d: %s", host, BJNP_PORT, strerror(errno));
+    snprintf(err, errlen, "cannot connect to %s (TCP %d): %s", host, addr_port(&job->addr),
+             strerror(errno));
     bjnp_job_close(job);
     return NULL;
   }

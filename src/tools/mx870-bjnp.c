@@ -8,6 +8,8 @@
  *
  * The relay lets a CUPS queue print through BJNP with a plain socket:// URI:
  * third-party CUPS backends cannot be installed on the sealed macOS system volume.
+ * It keeps a job until the printer can take it, so a printer that is off or has
+ * lost its Wi-Fi delays the job instead of losing it.
  * HOST may be "address", "address:port" or "auto" (the MX870 found by BJNP
  * discovery, looked up again when it stops answering).
  */
@@ -18,13 +20,69 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#define KEEPALIVE_MS 5000 /* the CUPS socket backend gives up after 90 s of silence */
+#define RETRY_S 3         /* pause between two attempts to reach the printer */
+
+/*
+ * Life signs to the CUPS backend while a job waits or prints. The backend stays
+ * connected until we close, so CUPS shows the job as printing until the printer
+ * really has it; it ignores the bytes. A failed write means the job was canceled.
+ */
+typedef struct {
+  pthread_t thread;
+  int fd;
+  int stop[2];
+  atomic_int gone;
+} keepalive_t;
+
+static void *keepalive_main(void *arg)
+{
+  keepalive_t *k = arg;
+  struct pollfd p = {k->stop[0], POLLIN, 0};
+  int n;
+
+  while ((n = poll(&p, 1, KEEPALIVE_MS)) == 0 || (n < 0 && errno == EINTR)) {
+    /* Never block: a client that does not read is still alive. */
+    if (n == 0 && send(k->fd, "", 1, MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EINTR &&
+        errno != ENOBUFS) {
+      k->gone = 1;
+      break;
+    }
+  }
+  return NULL;
+}
+
+static int keepalive_start(keepalive_t *k, int fd)
+{
+  k->fd = fd;
+  k->gone = 0;
+  if (pipe(k->stop))
+    return -1;
+  if (pthread_create(&k->thread, NULL, keepalive_main, k)) {
+    close(k->stop[0]);
+    close(k->stop[1]);
+    return -1;
+  }
+  return 0;
+}
+
+static void keepalive_stop(keepalive_t *k)
+{
+  close(k->stop[1]); /* wakes up poll() */
+  pthread_join(k->thread, NULL);
+  close(k->stop[0]);
+}
 
 static const char *user_name(void)
 {
@@ -33,19 +91,39 @@ static const char *user_name(void)
   return pw ? pw->pw_name : "mx870";
 }
 
-/* Stream fd to a new BJNP job. Returns 0 on success. */
-static int forward(const char *host, int fd, const char *title)
+/* Open a job, waiting for the printer as long as the client does. NULL if it left. */
+static bjnp_job_t *open_when_ready(const char *host, const char *title, keepalive_t *k)
 {
-  char err[256], buf[65536];
-  bjnp_job_t *job = bjnp_job_open(host, user_name(), title, err, sizeof(err));
+  char err[256];
+  int waiting = 0;
+
+  while (!k->gone) {
+    bjnp_job_t *job = bjnp_job_open(host, user_name(), title, err, sizeof(err));
+
+    if (job) {
+      if (waiting)
+        fprintf(stderr, "mx870-bjnp: printer found, sending the job\n");
+      if (!k->gone)
+        return job;
+      bjnp_job_close(job);
+      break;
+    }
+    if (!waiting++)
+      fprintf(stderr, "mx870-bjnp: %s; the job waits for the printer\n", err);
+    sleep(RETRY_S);
+  }
+  fprintf(stderr, "mx870-bjnp: job canceled before the printer was ready\n");
+  return NULL;
+}
+
+/* Stream fd to an open BJNP job and close it. Returns 0 on success. */
+static int forward(const char *host, int fd, bjnp_job_t *job)
+{
+  char buf[65536];
   ssize_t n;
   size_t total = 0;
   int rc = 0;
 
-  if (!job) {
-    fprintf(stderr, "mx870-bjnp: %s\n", err);
-    return -1;
-  }
   while ((n = read(fd, buf, sizeof(buf))) > 0 || (n < 0 && errno == EINTR)) {
     if (n < 0)
       continue;
@@ -81,6 +159,8 @@ static int relay(const char *host, int port)
   fprintf(stderr, "mx870-bjnp: relaying 127.0.0.1:%d -> %s (BJNP)\n", port, host);
   for (;;) {
     int c = accept(srv, NULL, NULL);
+    keepalive_t k;
+    bjnp_job_t *job;
 
     if (c < 0) {
       if (errno == EINTR)
@@ -89,7 +169,13 @@ static int relay(const char *host, int port)
       return 1;
     }
     /* One job at a time: the printer only takes one session anyway. */
-    forward(host, c, "CUPS job");
+    if (keepalive_start(&k, c)) {
+      perror("mx870-bjnp: keepalive");
+    } else {
+      if ((job = open_when_ready(host, "CUPS job", &k)))
+        forward(host, c, job);
+      keepalive_stop(&k);
+    }
     close(c);
   }
 }
@@ -118,12 +204,18 @@ int main(int argc, char **argv)
   }
   if ((argc == 4 || argc == 5) && !strcmp(argv[1], "send")) {
     int fd = strcmp(argv[3], "-") ? open(argv[3], O_RDONLY) : 0;
+    char err[256];
+    bjnp_job_t *job;
 
     if (fd < 0) {
       perror(argv[3]);
       return 1;
     }
-    return forward(argv[2], fd, argc == 5 ? argv[4] : argv[3]) ? 1 : 0;
+    if (!(job = bjnp_job_open(argv[2], user_name(), argc == 5 ? argv[4] : argv[3], err, sizeof(err)))) {
+      fprintf(stderr, "mx870-bjnp: %s\n", err);
+      return 1;
+    }
+    return forward(argv[2], fd, job) ? 1 : 0;
   }
   if ((argc == 3 || argc == 4) && !strcmp(argv[1], "relay"))
     return relay(argv[2], argc == 4 ? atoi(argv[3]) : 9870);
