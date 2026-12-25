@@ -3,7 +3,7 @@
  * tools/bjdump.py validates independently (see `make check`).
  */
 
-#include "../src/libmx870/mx870.h"
+#include "../src/libmx870/mx870_private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,6 +107,47 @@ static int count_in_file(const char *path, const uint8_t *pat, size_t len)
   return n;
 }
 
+/* On plain paper, neutral tones take the same black ink in grayscale and in color. */
+static void test_gray_matches_color(void)
+{
+  FILE *null = fopen("/dev/null", "wb");
+  int black[2][256];
+
+  for (int color = 0; color < 2; color++) {
+    mx870_job_t *job = mx870_job_new(write_file, null);
+    mx870_page_settings_t s = {0};
+    uint8_t *line;
+    int16_t *ink;
+    int w, h, dpi, k = -1;
+
+    s.paper = mx870_find_paper("iso_a4_210x297mm");
+    s.media = mx870_find_media("stationery");
+    s.quality = MX870_QUALITY_STANDARD;
+    s.color = color ? MX870_COLOR_RGB : MX870_COLOR_GRAY;
+    CHECK(!mx870_page_start(job, &s));
+    mx870_page_geometry(job, &w, &h, &dpi, NULL, NULL);
+    CHECK((job->mode->model == 0x31) == !color);
+    for (int i = 0; i < job->nplanes; i++)
+      if (job->planes[i].slot == MX870_SLOT_K)
+        k = i;
+    CHECK(k >= 0);
+    line = calloc((size_t)w, 3);
+    ink = calloc((size_t)w * (size_t)job->nplanes, sizeof(*ink));
+    for (int v = 0; v < 256; v++)
+      memset(line + (color ? 3 * v : v), v, color ? 3 : 1);
+    mx870_separate(job, line, ink);
+    for (int v = 0; v < 256; v++)
+      black[color][v] = k >= 0 ? ink[k * w + v] : -1;
+    free(ink);
+    free(line);
+    mx870_job_free(job);
+  }
+  CHECK(!memcmp(black[0], black[1], sizeof(black[0])));
+  CHECK(black[0][0] == 255 && black[0][255] == 0); /* text stays full black, paper stays blank */
+  CHECK(black[0][128] == 63);
+  fclose(null);
+}
+
 /* Test chart: CMY/RGB bars, a gray ramp, black text-like strokes, blank gap. */
 static void chart_pixel(int x, int y, int w, int h, uint8_t *rgb)
 {
@@ -196,6 +237,7 @@ int main(int argc, char **argv)
 
   test_packbits();
   test_pack5();
+  test_gray_matches_color();
 
   CHECK(mx870_find_paper("iso_a4_210x297mm") != NULL);
   CHECK(mx870_find_paper_by_size(5100, 6600) == mx870_find_paper("Letter"));

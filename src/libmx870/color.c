@@ -42,11 +42,13 @@ void mx870_separate(const mx870_job_t *job, const uint8_t *line, int16_t *out)
     }
 
     if (gray_out) {
-      /* Grayscale jobs use black ink only. */
-      int lum = (r * 77 + g * 150 + b * 29) >> 8;
+      /* Grayscale jobs use black ink only, with the same ink gain correction as below. */
+      int ink = 255 - ((r * 77 + g * 150 + b * 29) >> 8);
 
+      if (!job->settings.media->photo)
+        ink = (ink * ink + 127) / 255;
       if (black >= 0)
-        out[black * w + x] = (int16_t)(255 - lum);
+        out[black * w + x] = (int16_t)ink;
       continue;
     }
 

@@ -53,7 +53,9 @@ reconstitue donc les tables depuis le pilote qu'il a lui-même obtenu auprès de
 
 `--printer auto` retrouve la MX870 sur le réseau local (découverte BJNP) à la première
 impression, garde son adresse et la recherche de nouveau si elle ne répond plus, par exemple
-après un changement d'adresse attribué par la box. `--printer 192.168.1.20` fixe l'adresse.
+après un changement d'adresse attribué par la box. Si l'imprimante est éteinte ou a perdu le
+Wi-Fi, le travail reste en attente et part dès qu'elle répond ; l'annuler dans la file
+d'impression l'abandonne. `--printer 192.168.1.20` fixe l'adresse.
 L'application AirPrint accepte de même `bjnp://auto`.
 
 Prérequis : macOS sur Apple Silicon, les outils en ligne de commande Xcode
